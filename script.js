@@ -243,7 +243,6 @@ function loadDashboard() {
       renderProgreso(data.sesiones || []);
       renderMiPlan(data);
       restoreActiveSessionIfAny();
-      loadUserDashboardResources();
     })
     .catch(err => {
       console.error("Error al cargar dashboard:", err);
@@ -1290,18 +1289,46 @@ function executeDeleteUserByAdmin(event) {
     .catch(err => showToast(err.message, "error"));
 }
 
-function viewUserProgressModal(id_usuario) {
+// La lista de clientes no trae las rutinas: se piden al abrir un cliente y quedan en su registro
+function cargarRutinasCliente(u) {
+  if (u.rutinas) return Promise.resolve(u.rutinas);
+  return fetch(`${API_BASE}/admin/usuarios/${Number(u.id_usuario)}/rutinas`)
+    .then(r => r.json())
+    .then(res => {
+      if (!res.ok) throw new Error(res.msg || "No se pudieron cargar las rutinas");
+      u.rutinas = res.rutinas || [];
+      return u.rutinas;
+    });
+}
+
+let progresoClienteId = null;
+
+async function viewUserProgressModal(id_usuario) {
   const user = adminUsersData.find(u => u.id_usuario === id_usuario);
   if (!user) return;
+  progresoClienteId = id_usuario;
 
   $("#progressModalUserName").textContent = user.nombre_completo;
   $("#progressModalUserEmail").textContent = `${user.correo} • ${user.telefono || 'Sin teléfono'}`;
 
   // Renderizar Rutinas
   const routinesList = $("#modalUserRoutinesList");
+  routinesList.innerHTML = `<p style="font-size: 0.9rem; color: var(--text-muted);">Cargando rutinas…</p>`;
+  $("#userProgressModal").classList.remove("hidden");
+
+  try {
+    await cargarRutinasCliente(user);
+  } catch (err) {
+    console.error("Error cargando rutinas del cliente:", err);
+    if (progresoClienteId === id_usuario) {
+      routinesList.innerHTML = `<p style="font-size: 0.9rem; color: var(--danger);">No se pudieron cargar las rutinas. Cierra e intenta de nuevo.</p>`;
+    }
+    return;
+  }
+  if (progresoClienteId !== id_usuario) return; // se cerró o se abrió otro cliente mientras cargaba
   routinesList.innerHTML = "";
 
-  if (!user.rutinas || user.rutinas.length === 0) {
+  if (user.rutinas.length === 0) {
     routinesList.innerHTML = `<p style="font-size: 0.9rem; color: var(--text-muted);">El usuario no tiene rutinas registradas aún.</p>`;
   } else {
     user.rutinas.forEach(r => {
@@ -1325,17 +1352,23 @@ function viewUserProgressModal(id_usuario) {
       routinesList.appendChild(item);
     });
   }
-
-  $("#userProgressModal").classList.remove("hidden");
 }
 
 function closeUserProgressModal() {
+  progresoClienteId = null;
   $("#userProgressModal").classList.add("hidden");
 }
 
-function inspectRoutineDetailByAdmin(id_usuario, id_rutina) {
+async function inspectRoutineDetailByAdmin(id_usuario, id_rutina) {
   const user = adminUsersData.find(u => u.id_usuario === id_usuario);
-  if (!user || !user.rutinas) return;
+  if (!user) return;
+  try {
+    await cargarRutinasCliente(user);
+  } catch (err) {
+    console.error("Error cargando rutinas del cliente:", err);
+    showToast("No se pudo cargar la rutina. Intenta de nuevo.", "error");
+    return;
+  }
 
   const routine = user.rutinas.find(r => r.id_rutina === id_rutina);
   if (!routine) return;
@@ -2439,6 +2472,50 @@ function selectTemplateForRoutine(id_plantilla) {
 
 let adminResourcesData = [];
 let userResourcesData = [];
+let materialClientePedido = false;
+
+// Archivo guardado en la base: la lista trae solo su tipo (mime) y el contenido se pide al abrirlo
+function archivoEnBase(r) {
+  return !!(r && !r.url_recurso && r.mime);
+}
+
+const archivosAbiertos = new Map(); // id_recurso -> Promise con la URL local (blob:) del archivo
+
+function obtenerArchivoRecurso(r) {
+  const id = Number(r.id_recurso);
+  if (!archivosAbiertos.has(id)) {
+    const pedido = fetch(`${API_BASE}/recursos/${id}/archivo?v=${encodeURIComponent(r.created_at || "")}`)
+      .then(res => {
+        if (!res.ok) throw new Error(`Archivo ${id}: respuesta ${res.status}`);
+        return res.blob();
+      })
+      .then(blob => URL.createObjectURL(blob));
+    pedido.catch(() => archivosAbiertos.delete(id));
+    archivosAbiertos.set(id, pedido);
+  }
+  return archivosAbiertos.get(id);
+}
+
+function buscarRecurso(id) {
+  return adminResourcesData.find(r => r.id_recurso == id) || userResourcesData.find(r => r.id_recurso == id);
+}
+
+// Archivos que no se pueden ver en la página (Word, Excel...): se descargan
+async function descargarRecurso(id) {
+  const r = buscarRecurso(id);
+  if (!r) return;
+  try {
+    const a = document.createElement("a");
+    a.href = await obtenerArchivoRecurso(r);
+    a.download = r.nombre_archivo_orig || r.titulo || "archivo";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } catch (err) {
+    console.error("Error descargando material:", err);
+    showToast("No se pudo descargar el archivo. Intenta de nuevo.", "error");
+  }
+}
 
 function toggleAdminResourcesSection() {
   irAVista("material");
@@ -2471,6 +2548,7 @@ function getResourceUrl(url) {
   const cleanUrl = String(url).trim();
   // Solo se permiten enlaces web, imágenes/PDF incrustados y rutas del propio sitio
   if (!/^(https?:|data:image\/|data:application\/pdf|blob:|\/)/i.test(cleanUrl) && /^[a-z][a-z0-9+.-]*:/i.test(cleanUrl)) return '#';
+  if (cleanUrl.startsWith('blob:')) return cleanUrl;
   if (cleanUrl.startsWith('data:')) {
     if (cleanUrl.startsWith('data:application/pdf')) {
       const blob = dataURItoBlob(cleanUrl);
@@ -2494,14 +2572,24 @@ function getResourceUrl(url) {
   return pathUrl;
 }
 
-function openResourcePreviewById(id) {
-  const resource = (typeof adminResourcesData !== 'undefined' ? adminResourcesData : []).find(r => r.id_recurso == id) ||
-    (typeof userResourcesData !== 'undefined' ? userResourcesData : []).find(r => r.id_recurso == id);
+async function openResourcePreviewById(id) {
+  const resource = buscarRecurso(id);
   if (!resource) return;
-  openImagePreviewModal(resource.url_recurso, resource.titulo);
+  if (!archivoEnBase(resource)) {
+    openImagePreviewModal(resource.url_recurso, resource.titulo);
+    return;
+  }
+  showToast("Abriendo el archivo…", "info");
+  try {
+    const url = await obtenerArchivoRecurso(resource);
+    openImagePreviewModal(url, resource.titulo, resource.mime);
+  } catch (err) {
+    console.error("Error abriendo material:", err);
+    showToast("No se pudo abrir el archivo. Intenta de nuevo.", "error");
+  }
 }
 
-function openImagePreviewModal(url, title) {
+function openImagePreviewModal(url, title, mime = "") {
   let modal = $("#previewResourceModal");
   if (!modal) {
     modal = document.createElement("div");
@@ -2532,7 +2620,7 @@ function openImagePreviewModal(url, title) {
 
   const hrefUrl = getResourceUrl(url);
   const strUrl = String(url || '').toLowerCase();
-  const isPdf = strUrl.includes('application/pdf') || strUrl.endsWith('.pdf');
+  const isPdf = mime === 'application/pdf' || strUrl.includes('application/pdf') || strUrl.endsWith('.pdf');
 
   const img = $("#previewResourceImg");
   const iframe = $("#previewResourceIframe");
@@ -2553,7 +2641,7 @@ function openImagePreviewModal(url, title) {
   const fullBtn = $("#previewResourceFullBtn");
   if (fullBtn) {
     fullBtn.onclick = function () {
-      if (hrefUrl.startsWith('data:image/')) {
+      if (hrefUrl.startsWith('data:image/') || mime.startsWith('image/')) {
         const win = window.open();
         if (win) {
           win.document.write(`<html><head><title>${esc(title || 'Vista Previa')}</title></head><body style="margin:0;background:#0A0F1C;display:flex;justify-content:center;align-items:center;min-height:100vh;"><img src="${esc(hrefUrl)}" style="max-width:100%;max-height:100vh;object-fit:contain;"/></body></html>`);
@@ -2634,14 +2722,20 @@ function filterAdminResourcesByCategory() {
     card.style.cssText = "padding: 1.25rem; display: flex; flex-direction: column; justify-content: space-between;";
 
     const catBadge = getCategoryBadge(r.categoria);
-    const iconTag = getResourceIcon(r.tipo_recurso, r.url_recurso);
+    const iconTag = getResourceIcon(r.tipo_recurso, r.url_recurso || (r.mime ? `data:${r.mime}` : ''));
     const hrefUrl = getResourceUrl(r.url_recurso);
-    const isDataImg = r.url_recurso && String(r.url_recurso).startsWith('data:image/');
-    const isDataPdf = r.url_recurso && String(r.url_recurso).startsWith('data:application/pdf');
+    const enBase = archivoEnBase(r);
+    const isDataImg = enBase && String(r.mime).startsWith('image/');
+    const isDataPdf = enBase && r.mime === 'application/pdf';
     const isImage = isDataImg || (r.url_recurso && String(r.url_recurso).match(/\.(png|jpg|jpeg|webp|gif|svg)$/i));
     const isPdf = isDataPdf || (r.url_recurso && String(r.url_recurso).toLowerCase().endsWith('.pdf'));
 
-    const thumbnailHtml = isImage ? `
+    const thumbnailHtml = isDataImg ? `
+      <div style="margin-bottom: 0.8rem; border-radius: 8px; overflow: hidden; background: var(--surface-2); height: 110px; display: flex; flex-direction: column; align-items: center; justify-content: center; border: 1px solid var(--border-strong); cursor: pointer;" onclick="openResourcePreviewById(${esc(r.id_recurso)})" title="Haz clic para ver la imagen">
+        <span style="font-size: 2.2rem; margin-bottom: 0.2rem;">🖼️</span>
+        <span style="font-size: 0.82rem; color: var(--link); font-weight: 600;">Imagen (Toca para verla)</span>
+      </div>
+    ` : isImage ? `
       <div style="margin-bottom: 0.8rem; border-radius: 8px; overflow: hidden; background: var(--surface-2); height: 160px; display: flex; align-items: center; justify-content: center; border: 1px solid var(--border); cursor: pointer;" onclick="openResourcePreviewById(${esc(r.id_recurso)})" title="Haz clic para ampliar">
         <img src="${esc(hrefUrl)}" style="width: 100%; height: 100%; object-fit: cover;" alt="${esc(r.titulo)}">
       </div>
@@ -2655,6 +2749,10 @@ function filterAdminResourcesByCategory() {
     const actionBtn = (isImage || isPdf) ? `
       <button type="button" class="btn-primary" onclick="openResourcePreviewById(${esc(r.id_recurso)})" style="flex: 1; text-align: center; font-size: 0.85rem; padding: 0.55rem 0.8rem; border: none;">
         ${esc(isImage ? 'Ver Imagen' : 'Ver PDF')}
+      </button>
+    ` : enBase ? `
+      <button type="button" class="btn-primary" onclick="descargarRecurso(${esc(r.id_recurso)})" style="flex: 1; text-align: center; font-size: 0.85rem; padding: 0.55rem 0.8rem; border: none;">
+        Descargar archivo
       </button>
     ` : `
       <a href="${esc(hrefUrl)}" target="_blank" rel="noopener noreferrer" class="btn-primary" style="flex: 1; text-align: center; text-decoration: none; font-size: 0.85rem; padding: 0.55rem 0.8rem; border: none; display: inline-flex; align-items: center; justify-content: center;">
@@ -2674,7 +2772,7 @@ function filterAdminResourcesByCategory() {
         <p style="color: var(--text-muted); font-size: 0.88rem; margin-bottom: 0.8rem; line-height: 1.4;">${esc(r.descripcion || "Sin descripción adicional.")}</p>
 
         <div style="background: var(--surface-2); padding: 0.6rem 0.8rem; border-radius: 8px; font-size: 0.82rem; color: var(--link); margin-bottom: 1rem; border: 1px solid var(--border);">
-          ${iconTag}: <strong style="color: var(--text-main);">${esc(r.nombre_archivo_orig || (isDataImg ? 'Imagen Base64' : r.url_recurso))}</strong>
+          ${iconTag}: <strong style="color: var(--text-main);">${esc(r.nombre_archivo_orig || (enBase ? 'Archivo' : r.url_recurso))}</strong>
         </div>
       </div>
 
@@ -2915,6 +3013,7 @@ function toggleUserResourcesSection() {
 function loadUserDashboardResources() {
   const grid = $("#userResourcesGrid");
   if (!grid) return;
+  materialClientePedido = true;
 
   fetch(`${API_BASE}/recursos`)
     .then(r => r.json())
@@ -2924,6 +3023,7 @@ function loadUserDashboardResources() {
     })
     .catch(err => {
       console.error("Error cargando recursos cliente:", err);
+      materialClientePedido = false; // se reintenta al volver a abrir la vista
       grid.innerHTML = `<div style="grid-column: 1 / -1; color: var(--text-muted); text-align: center; padding: 2rem;">No se pudo cargar el contenido adicional.</div>`;
     });
 }
@@ -2956,14 +3056,20 @@ function filterUserResourcesByCategory() {
     card.style.cssText = "padding: 1.25rem; display: flex; flex-direction: column; justify-content: space-between;";
 
     const catBadge = getCategoryBadge(r.categoria);
-    const iconTag = getResourceIcon(r.tipo_recurso, r.url_recurso);
+    const iconTag = getResourceIcon(r.tipo_recurso, r.url_recurso || (r.mime ? `data:${r.mime}` : ''));
     const hrefUrl = getResourceUrl(r.url_recurso);
-    const isDataImg = r.url_recurso && String(r.url_recurso).startsWith('data:image/');
-    const isDataPdf = r.url_recurso && String(r.url_recurso).startsWith('data:application/pdf');
+    const enBase = archivoEnBase(r);
+    const isDataImg = enBase && String(r.mime).startsWith('image/');
+    const isDataPdf = enBase && r.mime === 'application/pdf';
     const isImage = isDataImg || (r.url_recurso && String(r.url_recurso).match(/\.(png|jpg|jpeg|webp|gif|svg)$/i));
     const isPdf = isDataPdf || (r.url_recurso && String(r.url_recurso).toLowerCase().endsWith('.pdf'));
 
-    const thumbnailHtml = isImage ? `
+    const thumbnailHtml = isDataImg ? `
+      <div style="margin-bottom: 0.8rem; border-radius: 8px; overflow: hidden; background: var(--surface-2); height: 110px; display: flex; flex-direction: column; align-items: center; justify-content: center; border: 1px solid var(--border-strong); cursor: pointer;" onclick="openResourcePreviewById(${esc(r.id_recurso)})" title="Haz clic para ver la imagen">
+        <span style="font-size: 2.2rem; margin-bottom: 0.2rem;">🖼️</span>
+        <span style="font-size: 0.82rem; color: var(--link); font-weight: 600;">Imagen (Toca para verla)</span>
+      </div>
+    ` : isImage ? `
       <div style="margin-bottom: 0.8rem; border-radius: 8px; overflow: hidden; background: var(--surface-2); height: 160px; display: flex; align-items: center; justify-content: center; border: 1px solid var(--border); cursor: pointer;" onclick="openResourcePreviewById(${esc(r.id_recurso)})" title="Haz clic para ampliar">
         <img src="${esc(hrefUrl)}" style="width: 100%; height: 100%; object-fit: cover;" alt="${esc(r.titulo)}">
       </div>
@@ -2977,6 +3083,10 @@ function filterUserResourcesByCategory() {
     const userActionBtn = (isImage || isPdf) ? `
       <button type="button" class="btn-primary" onclick="openResourcePreviewById(${esc(r.id_recurso)})" style="display: block; width: 100%; text-align: center; font-size: 0.88rem; padding: 0.6rem 1rem; border: none;">
         ${esc(isImage ? 'Ver Imagen' : 'Ver PDF')}
+      </button>
+    ` : enBase ? `
+      <button type="button" class="btn-primary" onclick="descargarRecurso(${esc(r.id_recurso)})" style="display: block; width: 100%; text-align: center; font-size: 0.88rem; padding: 0.6rem 1rem; border: none;">
+        Descargar archivo
       </button>
     ` : `
       <a href="${esc(hrefUrl)}" target="_blank" rel="noopener noreferrer" class="btn-primary" style="display: block; width: 100%; text-align: center; text-decoration: none; font-size: 0.88rem; padding: 0.6rem 1rem; border: none;">
@@ -2996,7 +3106,7 @@ function filterUserResourcesByCategory() {
         <p style="color: var(--text-muted); font-size: 0.88rem; margin-bottom: 0.8rem; line-height: 1.4;">${esc(r.descripcion || "Sin descripción adicional.")}</p>
 
         <div style="background: var(--surface-2); padding: 0.6rem 0.8rem; border-radius: 8px; font-size: 0.82rem; color: var(--link); margin-bottom: 1.2rem; border: 1px solid var(--border);">
-          ${iconTag}: <strong style="color: var(--text-main);">${esc(r.nombre_archivo_orig || (isDataImg ? 'Imagen Base64' : 'Ver Recurso'))}</strong>
+          ${iconTag}: <strong style="color: var(--text-main);">${esc(r.nombre_archivo_orig || (enBase ? 'Archivo' : 'Ver Recurso'))}</strong>
         </div>
       </div>
 
@@ -4097,7 +4207,6 @@ function renderFichaCliente(u) {
   const st = getClientStatusInfo(u);
   const vence = venceMostrado(u);
   const dias = diasHasta(vence);
-  const rutinas = u.rutinas || [];
   const nombreEl = $("#drawerNombre");
   if (nombreEl) nombreEl.textContent = u.nombre_completo;
 
@@ -4136,7 +4245,23 @@ function renderFichaCliente(u) {
       </dl>
     </section>
 
-    <section class="drawer-section" aria-label="Rutinas">
+    <section class="drawer-section" id="drawerRutinas" aria-label="Rutinas">
+      <h3>Rutinas</h3>
+      <p class="report-empty">Cargando rutinas…</p>
+    </section>`;
+
+  cargarRutinasCliente(u)
+    .then(rutinas => {
+      if (fichaClienteId === id) $("#drawerRutinas").innerHTML = rutinasFichaHtml(id, rutinas);
+    })
+    .catch(err => {
+      console.error("Error cargando rutinas del cliente:", err);
+      if (fichaClienteId === id) $("#drawerRutinas").innerHTML = `<h3>Rutinas</h3><p class="report-empty">No se pudieron cargar las rutinas.</p>`;
+    });
+}
+
+function rutinasFichaHtml(id, rutinas) {
+  return `
       <h3>Rutinas (${rutinas.length})</h3>
       ${rutinas.length ? rutinas.map(r => `
         <div class="rutina-item">
@@ -4146,8 +4271,7 @@ function renderFichaCliente(u) {
           </div>
           <button type="button" class="btn-secondary" style="width: auto;" onclick="inspectRoutineDetailByAdmin(${id}, ${Number(r.id_rutina)})"
             aria-label="Ver la rutina ${esc(r.titulo)}">Ver</button>
-        </div>`).join("") : `<p class="report-empty">Este cliente aún no tiene rutinas.</p>`}
-    </section>`;
+        </div>`).join("") : `<p class="report-empty">Este cliente aún no tiene rutinas.</p>`}`;
 }
 
 function claseDias(dias) {
@@ -4187,6 +4311,8 @@ function mostrarVistaCliente(nombre) {
     else a.removeAttribute("aria-current");
   });
   document.title = `ATLAS · ${VISTAS_CLIENTE[nombre].titulo}`;
+  // El material solo se pide al abrir "Mi plan", una vez por visita
+  if (nombre === "plan" && !materialClientePedido) loadUserDashboardResources();
   window.scrollTo(0, 0);
 }
 

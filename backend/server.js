@@ -643,6 +643,35 @@ app.post('/api/login', async (req, res) => {
   }
 });
 
+// Agrupa filas por una columna: Map de String(valor) -> filas (sin repetir esa columna)
+function agruparPor(filas, columna) {
+  const grupos = new Map();
+  for (const { [columna]: valor, ...fila } of filas) {
+    const clave = String(valor);
+    if (!grupos.has(clave)) grupos.set(clave, []);
+    grupos.get(clave).push(fila);
+  }
+  return grupos;
+}
+
+// Rutinas de un usuario con sus ejercicios: siempre 2 consultas, sin importar cuántas rutinas tenga
+async function obtenerRutinas(idUsuario) {
+  const [[rutinas], [ejercicios]] = await Promise.all([
+    pool.execute(
+      'SELECT id_rutina, titulo, descripcion, horario FROM rutinas WHERE id_usuario = ? ORDER BY id_rutina DESC',
+      [idUsuario]
+    ),
+    pool.execute(
+      `SELECT e.id_rutina, e.id_ejercicio, e.nombre_ejercicio, e.series, e.repeticiones, e.peso_kg, e.series_detalle_json, e.orden
+         FROM ejercicios_rutina e JOIN rutinas r ON r.id_rutina = e.id_rutina
+        WHERE r.id_usuario = ? ORDER BY e.orden ASC, e.id_ejercicio ASC`,
+      [idUsuario]
+    )
+  ]);
+  const porRutina = agruparPor(ejercicios, 'id_rutina');
+  return rutinas.map(r => ({ ...r, ejercicios: porRutina.get(String(r.id_rutina)) || [] }));
+}
+
 // ---------- DATOS DEL USUARIO Y SUS RUTINAS ----------
 app.get('/api/usuario/:id', requireAuth, async (req, res) => {
   const userId = req.params.id;
@@ -714,36 +743,13 @@ app.get('/api/usuario/:id', requireAuth, async (req, res) => {
       console.error('Error al obtener historial de sesiones:', e.message);
     }
 
-    // Rutinas
-    let rutRows = [];
+    // Rutinas con sus ejercicios
+    let rutinasConEjercicios = [];
     try {
-      const [rRows] = await pool.execute(
-        'SELECT id_rutina, titulo, descripcion, horario FROM rutinas WHERE id_usuario = ? ORDER BY id_rutina DESC',
-        [userId]
-      );
-      rutRows = rRows;
+      rutinasConEjercicios = await obtenerRutinas(userId);
     } catch (rErr) {
       console.error('Error al obtener rutinas:', rErr.message);
     }
-
-    // Cargar ejercicios para cada rutina
-    const rutinasConEjercicios = await Promise.all(
-      rutRows.map(async (r) => {
-        try {
-          const [ejercicios] = await pool.execute(
-            'SELECT id_ejercicio, nombre_ejercicio, series, repeticiones, peso_kg, series_detalle_json, orden FROM ejercicios_rutina WHERE id_rutina = ? ORDER BY orden ASC, id_ejercicio ASC',
-            [r.id_rutina]
-          );
-          return {
-            ...r,
-            ejercicios: ejercicios || []
-          };
-        } catch (ejErr) {
-          console.error(`Error cargando ejercicios para rutina ${r.id_rutina}:`, ejErr.message);
-          return { ...r, ejercicios: [] };
-        }
-      })
-    );
 
     res.json({
       nombre: user.nombre_completo || 'Usuario',
@@ -911,117 +917,68 @@ app.post('/api/sesiones', requireAuth, async (req, res) => {
 
 // ---------- RUTAS DE ADMINISTRACIÓN ----------
 
-// Obtener todos los usuarios clientes con sus membresías, rutinas e historial de entrenamiento
+// Obtener todos los usuarios clientes con su membresía y último pago.
+// Son 4 consultas en total, sin importar cuántos clientes haya: no agregar consultas por cliente.
+// Las rutinas se piden aparte, al abrir un cliente (GET /api/admin/usuarios/:id/rutinas).
 app.get('/api/admin/usuarios', requireRole('admin', 'recepcion'), async (req, res) => {
   try {
-    try { await pool.query('ALTER TABLE usuarios ADD COLUMN tiene_deuda TINYINT(1) DEFAULT 0'); } catch (e) { }
-    try { await pool.query('ALTER TABLE usuarios ADD COLUMN membresia_estado VARCHAR(20) DEFAULT "activa"'); } catch (e) { }
-    try { await pool.query('ALTER TABLE usuarios ADD COLUMN membresia_vence DATE NULL'); } catch (e) { }
-    try { await pool.query('ALTER TABLE usuarios ADD COLUMN rol VARCHAR(30) NULL'); } catch (e) { }
-    const [users] = await pool.query(
-      "SELECT id_usuario, nombre_completo, correo, cedula, telefono, membresia_estado, membresia_vence, tiene_deuda, id_rol FROM usuarios WHERE (id_rol != 1 OR id_rol IS NULL) AND (rol != 'administrador' OR rol IS NULL) ORDER BY id_usuario DESC"
-    );
+    const [[users], [membresias], [planes], [ultimosPagos]] = await Promise.all([
+      pool.query(
+        "SELECT id_usuario, nombre_completo, correo, cedula, telefono, membresia_estado, membresia_vence, tiene_deuda, id_rol FROM usuarios WHERE (id_rol != 1 OR id_rol IS NULL) AND (rol != 'administrador' OR rol IS NULL) ORDER BY id_usuario DESC"
+      ),
+      // Membresía vigente: la de fecha_fin más reciente
+      pool.query(
+        `SELECT id_usuario, estado, DATE_FORMAT(fecha_fin, '%Y-%m-%d') AS vence FROM (
+           SELECT id_usuario, estado, fecha_fin,
+                  ROW_NUMBER() OVER (PARTITION BY id_usuario ORDER BY fecha_fin DESC, id_membresia DESC) AS n
+             FROM membresias) m WHERE m.n = 1`
+      ),
+      // Plan del último pago que dio días de membresía (Mensualidad, Estudiante, Semana, Diario)
+      pool.query(
+        `SELECT id_usuario, plan FROM (
+           SELECT id_usuario, plan,
+                  ROW_NUMBER() OVER (PARTITION BY id_usuario ORDER BY fecha_fin_plan DESC, id_pago DESC) AS n
+             FROM pagos WHERE id_usuario IS NOT NULL AND plan <> 'Pago Deuda') p WHERE p.n = 1`
+      ),
+      // Último pago registrado, para ordenar por fecha de pago
+      pool.query(
+        "SELECT id_usuario, DATE_FORMAT(MAX(fecha_pago), '%Y-%m-%d') AS ultimo_pago FROM pagos WHERE id_usuario IS NOT NULL GROUP BY id_usuario"
+      )
+    ]);
 
-    const usuariosCompletos = await Promise.all(
-      users.map(async (u) => {
-        // Membresía con fallback seguro
-        let venceDefault = '-';
-        if (u.membresia_vence) {
-          venceDefault = formatYYYYMMDD(u.membresia_vence);
-        }
+    const memDe = new Map(membresias.map(m => [String(m.id_usuario), m]));
+    const planDe = new Map(planes.map(p => [String(p.id_usuario), p.plan]));
+    const pagoDe = new Map(ultimosPagos.map(p => [String(p.id_usuario), p.ultimo_pago]));
 
-        let membresia = {
-          estado: u.membresia_estado || 'activa',
-          vence: venceDefault
-        };
+    const usuarios = users.map(u => {
+      const id = String(u.id_usuario);
+      const mem = memDe.get(id);
+      const membresia = mem && mem.vence
+        ? { estado: mem.estado || 'activa', vence: mem.vence }
+        : { estado: u.membresia_estado || 'activa', vence: u.membresia_vence ? formatYYYYMMDD(u.membresia_vence) : '-' };
+      return {
+        ...u,
+        ultimo_plan: planDe.get(id) || null,
+        tiene_deuda: u.tiene_deuda ? 1 : 0,
+        membresia,
+        ultimo_pago: pagoDe.get(id) || null
+      };
+    });
 
-        try {
-          const [memRows] = await pool.query(
-            "SELECT estado, DATE_FORMAT(fecha_fin, '%Y-%m-%d') AS vence FROM membresias WHERE id_usuario = ? ORDER BY fecha_fin DESC LIMIT 1",
-            [u.id_usuario]
-          );
-          if (memRows.length > 0 && memRows[0].vence) {
-            membresia = {
-              estado: memRows[0].estado || 'activa',
-              vence: formatYYYYMMDD(memRows[0].vence)
-            };
-          }
-        } catch (e) { }
-
-        // Plan del último pago que dio días de membresía (Mensualidad, Estudiante, Semana, Diario)
-        let ultimo_plan = null;
-        try {
-          const [planRows] = await pool.execute(
-            "SELECT plan FROM pagos WHERE id_usuario = ? AND plan <> 'Pago Deuda' ORDER BY fecha_fin_plan DESC, id_pago DESC LIMIT 1",
-            [u.id_usuario]
-          );
-          if (planRows.length) ultimo_plan = planRows[0].plan;
-        } catch (plErr) { }
-
-        // Último Pago registrado para ordenar por fecha de pago
-        let ultimo_pago = null;
-        try {
-          const [payRows] = await pool.execute(
-            "SELECT DATE_FORMAT(MAX(fecha_pago), '%Y-%m-%d') as ultimo_pago FROM pagos WHERE id_usuario = ?",
-            [u.id_usuario]
-          );
-          if (payRows.length && payRows[0].ultimo_pago) {
-            ultimo_pago = payRows[0].ultimo_pago;
-          }
-        } catch (pErr) { }
-
-        // Rutinas del usuario
-        let rutinasConEjercicios = [];
-        try {
-          const [rutRows] = await pool.execute(
-            'SELECT id_rutina, titulo, descripcion, horario FROM rutinas WHERE id_usuario = ? ORDER BY id_rutina DESC',
-            [u.id_usuario]
-          );
-
-          rutinasConEjercicios = await Promise.all(
-            rutRows.map(async (r) => {
-              try {
-                const [ejercicios] = await pool.execute(
-                  'SELECT id_ejercicio, nombre_ejercicio, series, repeticiones, peso_kg, series_detalle_json FROM ejercicios_rutina WHERE id_rutina = ? ORDER BY orden ASC, id_ejercicio ASC',
-                  [r.id_rutina]
-                );
-                return { ...r, ejercicios: ejercicios || [] };
-              } catch (ejE) {
-                return { ...r, ejercicios: [] };
-              }
-            })
-          );
-        } catch (rErr) { }
-
-        // Historial de sesiones
-        let sesiones = [];
-        try {
-          const [sesRows] = await pool.execute(
-            'SELECT id_sesion, fecha, detalle_json FROM historial_sesiones WHERE id_usuario = ? ORDER BY fecha DESC LIMIT 10',
-            [u.id_usuario]
-          );
-          sesiones = sesRows.map(s => ({
-            ...s,
-            detalle: typeof s.detalle_json === 'string' ? JSON.parse(s.detalle_json) : s.detalle_json
-          }));
-        } catch (sErr) { }
-
-        return {
-          ...u,
-          ultimo_plan,
-          tiene_deuda: u.tiene_deuda ? 1 : 0,
-          membresia,
-          ultimo_pago,
-          rutinas: rutinasConEjercicios,
-          sesiones
-        };
-      })
-    );
-
-    res.json({ ok: true, usuarios: usuariosCompletos });
+    res.json({ ok: true, usuarios });
   } catch (err) {
     console.error('Error en GET /api/admin/usuarios:', err);
     res.status(500).json({ msg: 'Error al obtener usuarios. Intenta de nuevo o contacta al administrador.' });
+  }
+});
+
+// Rutinas de un cliente con sus ejercicios (ficha del cliente en el panel)
+app.get('/api/admin/usuarios/:id/rutinas', requireRole('admin', 'recepcion'), async (req, res) => {
+  try {
+    res.json({ ok: true, rutinas: await obtenerRutinas(req.params.id) });
+  } catch (err) {
+    console.error('Error en GET /api/admin/usuarios/:id/rutinas:', err);
+    res.status(500).json({ ok: false, msg: 'Error al obtener las rutinas del cliente.' });
   }
 });
 
@@ -1132,12 +1089,6 @@ app.post('/api/admin/pagos', requireRole('admin', 'recepcion'), async (req, res)
   const esAbonoVal = (es_abono === true || es_abono === 1 || es_abono === '1' || es_abono === 'true') ? 1 : 0;
 
   try {
-    // Asegurar que las columnas existan defensivamente en la base de datos
-    try { await pool.query('ALTER TABLE pagos ADD COLUMN es_abono TINYINT(1) DEFAULT 0'); } catch (e) { }
-    try { await pool.query("ALTER TABLE pagos ADD COLUMN turno ENUM('AM','PM') DEFAULT NULL AFTER es_abono"); } catch (e) { }
-    try { await pool.query('ALTER TABLE pagos MODIFY COLUMN moneda VARCHAR(20) NOT NULL'); } catch (e) { }
-    try { await pool.query('ALTER TABLE usuarios ADD COLUMN tiene_deuda TINYINT(1) DEFAULT 0'); } catch (e) { }
-
     const turnoVal = (turno === 'AM' || turno === 'PM') ? turno : null;
 
     let diasPlan = 0;
@@ -1214,8 +1165,6 @@ app.post('/api/admin/pagos', requireRole('admin', 'recepcion'), async (req, res)
 // Obtener historial de pagos filtrado por fecha o por búsqueda de cliente (Preserva historial aun si se elimina el cliente)
 app.get('/api/admin/pagos', requireRole('admin'), async (req, res) => {
   try {
-    try { await pool.query('ALTER TABLE pagos ADD COLUMN es_abono TINYINT(1) DEFAULT 0'); } catch (e) { }
-    try { await pool.query("ALTER TABLE pagos ADD COLUMN turno ENUM('AM','PM') DEFAULT NULL AFTER es_abono"); } catch (e) { }
     const { fecha, q, usuario_id } = req.query;
     let querySql = `
       SELECT p.id_pago, p.monto, p.moneda, p.plan, p.es_abono, p.turno,
@@ -1644,15 +1593,12 @@ app.get('/api/plantillas', requireAuth, async (req, res) => {
   try {
     const [plantillas] = await pool.execute('SELECT id_plantilla, titulo, descripcion, horario FROM plantillas_rutinas ORDER BY id_plantilla DESC');
 
-    const result = await Promise.all(
-      plantillas.map(async (p) => {
-        const [ejercicios] = await pool.execute(
-          'SELECT id_ejercicio_plantilla, nombre_ejercicio, series, repeticiones, peso_kg, series_detalle_json FROM ejercicios_plantilla WHERE id_plantilla = ? ORDER BY orden ASC, id_ejercicio_plantilla ASC',
-          [p.id_plantilla]
-        );
-        return { ...p, ejercicios };
-      })
+    // Una sola consulta para los ejercicios de todas las plantillas
+    const [ejercicios] = await pool.query(
+      'SELECT id_plantilla, id_ejercicio_plantilla, nombre_ejercicio, series, repeticiones, peso_kg, series_detalle_json FROM ejercicios_plantilla ORDER BY orden ASC, id_ejercicio_plantilla ASC'
     );
+    const porPlantilla = agruparPor(ejercicios, 'id_plantilla');
+    const result = plantillas.map(p => ({ ...p, ejercicios: porPlantilla.get(String(p.id_plantilla)) || [] }));
 
     res.json({ ok: true, plantillas: result });
   } catch (err) {
@@ -1740,22 +1686,89 @@ app.delete('/api/admin/plantillas/:id', requireRole('admin', 'recepcion'), async
 
 // ---------- RUTAS: MATERIAL Y CONTENIDO ADICIONAL ----------
 
-// Listar recursos de apoyo
+// TiDB cobra por cada KiB que sale de la base. Por eso la lista va SIN el contenido de los archivos
+// (solo su tipo) y cada archivo se pide aparte, al abrirlo. Ambos se guardan en memoria del servidor.
+const LISTA_RECURSOS_MS = 10 * 60 * 1000;
+const MAX_CACHE_ARCHIVOS = 40 * 1024 * 1024;
+let listaRecursos = null; // { filas, hasta }
+const cacheArchivos = new Map(); // id_recurso -> { mime, datos }; el primero es el menos usado
+let versionRecursos = 0; // evita guardar en memoria una lectura empezada antes de un cambio
+
+function olvidarRecursos(id) {
+  versionRecursos++;
+  listaRecursos = null;
+  if (id !== undefined) cacheArchivos.delete(Number(id));
+}
+
+async function obtenerListaRecursos() {
+  if (listaRecursos && listaRecursos.hasta > Date.now()) return listaRecursos.filas;
+  const version = versionRecursos;
+  const [filas] = await pool.query(
+    `SELECT id_recurso, titulo, descripcion, categoria, tipo_recurso, nombre_archivo_orig, created_at,
+            CASE WHEN url_recurso LIKE 'data:%' THEN NULL ELSE url_recurso END AS url_recurso,
+            CASE WHEN url_recurso LIKE 'data:%' THEN SUBSTRING_INDEX(SUBSTRING(url_recurso, 6, 120), ';', 1) ELSE NULL END AS mime
+       FROM recursos_apoyo ORDER BY id_recurso DESC`
+  );
+  if (version === versionRecursos) listaRecursos = { filas, hasta: Date.now() + LISTA_RECURSOS_MS };
+  return filas;
+}
+
+async function obtenerArchivoRecurso(id) {
+  let archivo = cacheArchivos.get(id);
+  if (archivo) {
+    cacheArchivos.delete(id);
+    cacheArchivos.set(id, archivo);
+    return archivo;
+  }
+  const version = versionRecursos;
+  const [rows] = await pool.execute('SELECT url_recurso FROM recursos_apoyo WHERE id_recurso = ?', [id]);
+  const url = rows.length ? String(rows[0].url_recurso) : '';
+  const coma = url.indexOf(',');
+  if (!url.startsWith('data:') || coma < 0) return null;
+  archivo = {
+    mime: url.slice(5, coma).split(';')[0] || 'application/octet-stream',
+    datos: Buffer.from(url.slice(coma + 1), 'base64')
+  };
+  if (version === versionRecursos) {
+    cacheArchivos.set(id, archivo);
+    let total = 0;
+    for (const a of cacheArchivos.values()) total += a.datos.length;
+    for (const [clave, a] of cacheArchivos) {
+      if (total <= MAX_CACHE_ARCHIVOS) break;
+      cacheArchivos.delete(clave);
+      total -= a.datos.length;
+    }
+  }
+  return archivo;
+}
+
+// Listar recursos de apoyo (sin el contenido de los archivos)
 app.get('/api/recursos', requireAuth, async (req, res) => {
   const { categoria } = req.query;
   try {
-    let query = 'SELECT * FROM recursos_apoyo';
-    let params = [];
-    if (categoria && categoria !== 'todas') {
-      query += ' WHERE categoria = ?';
-      params.push(categoria);
-    }
-    query += ' ORDER BY id_recurso DESC';
-    const [rows] = await pool.execute(query, params);
-    res.json({ ok: true, recursos: rows });
+    let recursos = await obtenerListaRecursos();
+    if (categoria && categoria !== 'todas') recursos = recursos.filter(r => r.categoria === categoria);
+    res.json({ ok: true, recursos });
   } catch (err) {
     console.error('Error en GET /api/recursos:', err);
     res.status(500).json({ msg: 'Error al obtener contenido adicional.' });
+  }
+});
+
+// Contenido de un archivo de Material. Un archivo no se edita: el navegador puede guardarlo (la URL lleva ?v=)
+app.get('/api/recursos/:id/archivo', requireAuth, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ ok: false, msg: 'Material inválido.' });
+  try {
+    const archivo = await obtenerArchivoRecurso(id);
+    if (!archivo) return res.status(404).json({ ok: false, msg: 'El archivo ya no está disponible.' });
+    res.set('Content-Type', archivo.mime);
+    res.set('Content-Disposition', 'attachment');
+    res.set('Cache-Control', 'private, max-age=2592000, immutable');
+    res.send(archivo.datos);
+  } catch (err) {
+    console.error('Error en GET /api/recursos/:id/archivo:', err);
+    res.status(500).json({ ok: false, msg: 'Error al obtener el archivo. Intenta de nuevo.' });
   }
 });
 
@@ -1796,16 +1809,12 @@ app.post('/api/admin/recursos', requireRole('admin'), (req, res, next) => {
   }
 
   try {
-    // Asegurar que la columna url_recurso sea LONGTEXT
-    try {
-      await pool.query('ALTER TABLE recursos_apoyo MODIFY COLUMN url_recurso LONGTEXT NOT NULL');
-    } catch (e) { }
-
     const [result] = await pool.query(
       'INSERT INTO recursos_apoyo (titulo, descripcion, categoria, tipo_recurso, url_recurso, nombre_archivo_orig) VALUES (?, ?, ?, ?, ?, ?)',
       [titulo.trim(), descripcion || null, categoria || 'General', finalTipo, finalUrl, nombreOrig]
     );
 
+    olvidarRecursos();
     res.json({ ok: true, id_recurso: result.insertId, msg: 'Material y Contenido Adicional agregado con éxito.' });
   } catch (err) {
     console.error('Error en POST /api/admin/recursos:', err);
@@ -1817,7 +1826,10 @@ app.post('/api/admin/recursos', requireRole('admin'), (req, res, next) => {
 app.delete('/api/admin/recursos/:id', requireRole('admin'), async (req, res) => {
   const id = req.params.id;
   try {
-    const [rows] = await pool.query('SELECT * FROM recursos_apoyo WHERE id_recurso = ?', [id]);
+    const [rows] = await pool.query(
+      "SELECT tipo_recurso, CASE WHEN url_recurso LIKE 'data:%' THEN '' ELSE url_recurso END AS url_recurso FROM recursos_apoyo WHERE id_recurso = ?",
+      [id]
+    );
     if (rows.length > 0) {
       const recurso = rows[0];
       if (recurso.tipo_recurso === 'archivo' && recurso.url_recurso.startsWith('/uploads/')) {
@@ -1828,6 +1840,7 @@ app.delete('/api/admin/recursos/:id', requireRole('admin'), async (req, res) => 
       }
       await pool.query('DELETE FROM recursos_apoyo WHERE id_recurso = ?', [id]);
     }
+    olvidarRecursos(id);
     res.json({ ok: true, msg: 'Material eliminado con éxito.' });
   } catch (err) {
     console.error('Error en DELETE /api/admin/recursos:', err);
