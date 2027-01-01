@@ -207,6 +207,10 @@ const pool = mysql.createPool({
   port: process.env.DB_PORT ? parseInt(process.env.DB_PORT, 10) : 3306,
   waitForConnections: true,
   connectionLimit: 10,
+  // TiDB Cloud corta las conexiones tras 340 s sin uso: se cierran antes, al minuto.
+  // mysql2 solo aplica idleTimeout si maxIdle es menor que connectionLimit.
+  maxIdle: 5,
+  idleTimeout: 60000,
   queueLimit: 0,
   charset: 'utf8mb4',
   ssl: opcionesSSL()
