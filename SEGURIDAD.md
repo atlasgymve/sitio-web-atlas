@@ -23,7 +23,7 @@ En tu servicio de Render, ve a **Environment** y agrega o revisa estas variables
 | `SESSION_SECRET` | Usa el botón **Generate** de Render, o pega un texto largo y aleatorio |
 | `ADMIN_PASSWORD` | La **nueva** contraseña del administrador |
 | `RECEPCION_PASSWORD` | La **nueva** contraseña de recepción |
-| `DB_HOST`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `DB_PORT` | Ya deberían estar configuradas (Aiven). Verifica que existan, porque el código ya no trae una contraseña por defecto |
+| `DB_HOST`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `DB_PORT` | Los datos de conexión de TiDB Cloud (puerto `4000`; agrega también `DB_SSL=true`). Verifica que existan, porque el código ya no trae una contraseña por defecto |
 
 Después de guardar las variables, haz commit y push de los cambios. Render vuelve a desplegar el servicio y, al arrancar, aplica las nuevas contraseñas.
 

@@ -176,11 +176,27 @@ if (!fs.existsSync(uploadsDir)) {
 app.use('/uploads', express.static(uploadsDir));
 
 // Configuración de Multer para carga de archivos en memoria (almacenamiento permanente Base64)
+// TiDB admite hasta 6 MiB por fila y Base64 aumenta el tamaño un 33 %: 4 MB es el máximo seguro.
+// Si se cambia, actualizar también MAX_ARCHIVO_MB en script.js.
+const MAX_ARCHIVO_MB = 4;
 const storage = multer.memoryStorage();
 const upload = multer({
   storage: storage,
-  limits: { fileSize: 15 * 1024 * 1024 }
+  limits: { fileSize: MAX_ARCHIVO_MB * 1024 * 1024 }
 });
+
+// Conexión cifrada a la base: TiDB Cloud la exige y se verifica su certificado.
+// Con DB_SSL=true en otro proveedor se cifra sin verificar el certificado (como hasta ahora).
+function opcionesSSL() {
+  const host = (process.env.DB_HOST || '').toLowerCase();
+  if (host.endsWith('.tidbcloud.com')) {
+    return { minVersion: 'TLSv1.2', rejectUnauthorized: true, verifyIdentity: true };
+  }
+  if (process.env.DB_SSL === 'true' || host.includes('aivencloud.com')) {
+    return { rejectUnauthorized: false };
+  }
+  return false;
+}
 
 // Pool de conexión MySQL (Soporta Variables de Entorno para Render / Cloud DB)
 const pool = mysql.createPool({
@@ -193,9 +209,7 @@ const pool = mysql.createPool({
   connectionLimit: 10,
   queueLimit: 0,
   charset: 'utf8mb4',
-  ssl: (process.env.DB_SSL === 'true' || (process.env.DB_HOST && process.env.DB_HOST.includes('aivencloud.com')))
-    ? { rejectUnauthorized: false }
-    : false
+  ssl: opcionesSSL()
 });
 
 // Inicialización segura de esquemas y tablas sin detener la app ante fallos de inicio
@@ -1114,7 +1128,7 @@ app.post('/api/admin/pagos', requireRole('admin', 'recepcion'), async (req, res)
   const esAbonoVal = (es_abono === true || es_abono === 1 || es_abono === '1' || es_abono === 'true') ? 1 : 0;
 
   try {
-    // Asegurar que las columnas existan defensivamente en la base de datos de Aiven
+    // Asegurar que las columnas existan defensivamente en la base de datos
     try { await pool.query('ALTER TABLE pagos ADD COLUMN es_abono TINYINT(1) DEFAULT 0'); } catch (e) { }
     try { await pool.query("ALTER TABLE pagos ADD COLUMN turno ENUM('AM','PM') DEFAULT NULL AFTER es_abono"); } catch (e) { }
     try { await pool.query('ALTER TABLE pagos MODIFY COLUMN moneda VARCHAR(20) NOT NULL'); } catch (e) { }
@@ -1746,6 +1760,9 @@ app.post('/api/admin/recursos', requireRole('admin'), (req, res, next) => {
   upload.single('archivo')(req, res, (err) => {
     if (err) {
       console.error('Error en Multer upload:', err);
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({ ok: false, msg: `El archivo supera el máximo de ${MAX_ARCHIVO_MB} MB. Comprímelo o súbelo a Google Drive y agrégalo como enlace.` });
+      }
       return res.status(400).json({ ok: false, msg: 'Error en la carga del archivo. Intenta de nuevo o contacta al administrador.' });
     }
     next();
@@ -1775,7 +1792,7 @@ app.post('/api/admin/recursos', requireRole('admin'), (req, res, next) => {
   }
 
   try {
-    // Asegurar que la columna url_recurso sea LONGTEXT en Aiven MySQL
+    // Asegurar que la columna url_recurso sea LONGTEXT
     try {
       await pool.query('ALTER TABLE recursos_apoyo MODIFY COLUMN url_recurso LONGTEXT NOT NULL');
     } catch (e) { }

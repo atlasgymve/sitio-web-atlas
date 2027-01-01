@@ -3,7 +3,7 @@
 Sistema web para un gimnasio en Venezuela: clientes, membresías, pagos en varias monedas, rutinas de entrenamiento, control de entrada (asistencia) y vencimientos. Todo el texto visible para el usuario está en **español**.
 
 ## Arquitectura
-- **Backend:** `backend/server.js` (Node + Express + mysql2, un solo archivo). Base de datos MySQL en Aiven.
+- **Backend:** `backend/server.js` (Node + Express + mysql2, un solo archivo). Base de datos compatible con MySQL en TiDB Cloud Starter (antes Aiven). No usar triggers ni procedimientos almacenados: TiDB no los admite.
 - **Frontend:** HTML + JavaScript sin framework.
   - `index.html`: login.
   - `dashboard.html`: vista del cliente (rutinas y entrenamiento).
@@ -13,6 +13,8 @@ Sistema web para un gimnasio en Venezuela: clientes, membresías, pagos en varia
 - **Despliegue:** Render, desde la rama `main` del repo `atlasgymve/sitio-web-atlas`. Cada push a `main` se publica automáticamente en https://atlasgym.onrender.com
 - **Configuración:** variables de entorno en Render. En local, un archivo `.env` (ver `.env.example`). Nunca escribir contraseñas en el código ni subir `.env`.
 - El esquema de la base se crea y actualiza solo al arrancar, en `initDatabaseSchema()`, con `CREATE TABLE IF NOT EXISTS` y `ALTER TABLE` dentro de try/catch. Las tablas nuevas siguen ese mismo patrón.
+- `schema.sql`: esquema completo para crear una base nueva desde cero (las tablas base no las crea el servidor). Si cambia una tabla, actualizarlo también.
+- Los archivos de Material se guardan en la base: máximo 4 MB (`MAX_ARCHIVO_MB` en `server.js` y `script.js`), porque TiDB admite hasta 6 MiB por fila.
 
 ## Roles y seguridad (no romper)
 - El login devuelve un **token firmado** (HMAC). El frontend lo envía automáticamente en `Authorization: Bearer` (en `script.js` se reemplaza `window.fetch` para las URLs de `API_BASE`).
