@@ -2762,6 +2762,9 @@ function compressImageFile(file, maxWidth = 1200, maxHeight = 1200, quality = 0.
   });
 }
 
+// Debe coincidir con MAX_ARCHIVO_MB de backend/server.js
+const MAX_ARCHIVO_MB = 4;
+
 async function saveResource(e) {
   e.preventDefault();
 
@@ -2796,6 +2799,11 @@ async function saveResource(e) {
       }
       const rawFile = fileInput.files[0];
       const fileToUpload = await compressImageFile(rawFile);
+      if (fileToUpload.size > MAX_ARCHIVO_MB * 1024 * 1024) {
+        showToast(`El archivo supera el máximo de ${MAX_ARCHIVO_MB} MB. Comprímelo o súbelo a Google Drive y agrégalo como enlace.`, "aviso");
+        if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = "Guardar Material"; }
+        return;
+      }
       formData.append('archivo', fileToUpload);
     } else {
       if (!linkInput || !linkInput.value.trim()) {
