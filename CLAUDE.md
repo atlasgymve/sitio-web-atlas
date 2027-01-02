@@ -15,6 +15,9 @@ Sistema web para un gimnasio en Venezuela: clientes, membresías, pagos en varia
 - El esquema de la base se crea y actualiza solo al arrancar, en `initDatabaseSchema()`, con `CREATE TABLE IF NOT EXISTS` y `ALTER TABLE` dentro de try/catch. Las tablas nuevas siguen ese mismo patrón.
 - `schema.sql`: esquema completo para crear una base nueva desde cero (las tablas base no las crea el servidor). Si cambia una tabla, actualizarlo también.
 - Los archivos de Material se guardan en la base: máximo 4 MB (`MAX_ARCHIVO_MB` en `server.js` y `script.js`), porque TiDB admite hasta 6 MiB por fila.
+- **Consumo de la base:** TiDB cobra por consulta y por cada KiB que sale de la base (plan gratuito: 50 millones de RU al mes). No hacer consultas por cada cliente, rutina o plantilla (usar una sola consulta y agrupar en el servidor), no usar `SELECT *` en `recursos_apoyo` y no ejecutar `ALTER TABLE` fuera de `initDatabaseSchema()`.
+  - `GET /api/recursos` devuelve la lista sin el contenido de los archivos (solo `mime`); el contenido se pide al abrirlo en `GET /api/recursos/:id/archivo`. El servidor guarda ambos en memoria: si se cambia `recursos_apoyo`, llamar a `olvidarRecursos()`.
+  - `GET /api/admin/usuarios` no trae rutinas: se piden al abrir un cliente en `GET /api/admin/usuarios/:id/rutinas` (`cargarRutinasCliente()` en `script.js`).
 
 ## Roles y seguridad (no romper)
 - El login devuelve un **token firmado** (HMAC). El frontend lo envía automáticamente en `Authorization: Bearer` (en `script.js` se reemplaza `window.fetch` para las URLs de `API_BASE`).
